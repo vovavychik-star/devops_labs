@@ -1,0 +1,111 @@
+services:
+  pg-primary:
+    image: postgres:15-alpine
+    container_name: pg-primary
+    environment:
+      POSTGRES_USER: app_user
+      POSTGRES_PASSWORD: app_password
+      POSTGRES_DB: delivery_db
+    ports:
+      - "5434:5432"
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - ./config/init-primary.sh:/docker-entrypoint-initdb.d/init-primary.sh:ro
+    command: >
+      postgres
+      -c wal_level=replica
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c hot_standby=on
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_user -d delivery_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - db-net
+
+  pg-replica:
+    image: postgres:15-alpine
+    container_name: pg-replica
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: replicator_pass
+    ports:
+      - "5435:5432"
+    volumes:
+      - pg_replica_data:/var/lib/postgresql/data
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        if [ -z "$$(ls -A /var/lib/postgresql/data)" ]; then
+          echo "Initializing replica from pg-primary..."
+          until pg_isready -h pg-primary -p 5432 -U replicator; do
+            sleep 1
+          done
+          pg_basebackup -h pg-primary -p 5432 -U replicator -D /var/lib/postgresql/data -Fp -Xs -P -R -S replica_slot
+          chmod 0700 /var/lib/postgresql/data
+          chown -R postgres:postgres /var/lib/postgresql/data
+        fi
+        exec docker-entrypoint.sh postgres -c hot_standby=on
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app_user -d delivery_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - db-net
+
+  order-service:
+    build: ./app
+    container_name: order-service
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+      pg-replica:
+        condition: service_healthy
+    environment:
+      DB_USER: app_user
+      DB_PASSWORD: app_password
+      DB_NAME: delivery_db
+      PRIMARY_HOST: pg-primary
+      REPLICA_HOST: pg-replica
+    ports:
+      - "8000:8000"
+    networks:
+      - db-net
+
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: prometheus
+    volumes:
+      - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9091:9090"
+    networks:
+      - db-net
+
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./config/grafana-datasource.yml:/etc/grafana/provisioning/datasources/datasource.yml:ro
+    ports:
+      - "3001:3000"
+    networks:
+      - db-net
+
+volumes:
+  pg_primary_data:
+  pg_replica_data:
+
+networks:
+  db-net:
+    driver: bridge

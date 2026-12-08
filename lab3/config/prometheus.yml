@@ -1,0 +1,8 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: "orders-and-pg-cluster"
+    static_configs:
+      - targets: ["order-service:8000"]
