@@ -1,0 +1,89 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gitlab-runner-sa
+  namespace: gitlab-runners
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gitlab-runner-role
+  namespace: gitlab-runners
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/exec", "pods/attach", "pods/log", "secrets", "configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gitlab-runner-rb
+  namespace: gitlab-runners
+subjects:
+  - kind: ServiceAccount
+    name: gitlab-runner-sa
+    namespace: gitlab-runners
+roleRef:
+  kind: Role
+  name: gitlab-runner-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gitlab-runner-config
+  namespace: gitlab-runners
+data:
+  config.toml: |
+    concurrent = 4
+    check_interval = 3
+
+    [[runners]]
+      name = "k8s-ephemeral-runner"
+      url = "https://gitlab.local"
+      token = "glrt-939R1U3YyEhu1cw7eyzwfW86MQpwOjEKdDozCnU6MQ8.01.171n8m5s7"
+      tls-ca-file = "/etc/gitlab-runner/certs/gitlab.local.crt"
+      executor = "kubernetes"
+      [runners.kubernetes]
+        namespace = "gitlab-runners"
+        image = "alpine:3.21"
+        pull_policy = ["if-not-present"]
+        poll_timeout = 300
+        [[runners.kubernetes.volumes.secret]]
+          name = "gitlab-ca-cert"
+          mount_path = "/etc/gitlab-runner/certs"
+          read_only = true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gitlab-runner-k8s
+  namespace: gitlab-runners
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gitlab-runner-k8s
+  template:
+    metadata:
+      labels:
+        app: gitlab-runner-k8s
+    spec:
+      serviceAccountName: gitlab-runner-sa
+      containers:
+        - name: gitlab-runner
+          image: gitlab/gitlab-runner:alpine
+          command: ["gitlab-runner", "run", "--config=/etc/gitlab-runner/config/config.toml"]
+          volumeMounts:
+            - name: runner-config
+              mountPath: /etc/gitlab-runner/config
+            - name: ca-cert
+              mountPath: /etc/gitlab-runner/certs
+              readOnly: true
+      volumes:
+        - name: runner-config
+          configMap:
+            name: gitlab-runner-config
+        - name: ca-cert
+          secret:
+            secretName: gitlab-ca-cert

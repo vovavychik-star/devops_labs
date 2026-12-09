@@ -1,0 +1,171 @@
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: lab5-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./config/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./config/nginx/certs:/etc/nginx/certs:ro
+    depends_on:
+      - keycloak
+      - gitlab
+      - grafana
+    networks:
+      platform_net:
+        aliases:
+          - gitlab.local
+          - auth.local
+          - grafana.local
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: lab5-keycloak
+    restart: unless-stopped
+    command: start-dev --http-port=8080 --proxy-headers=xforwarded
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: AdminPassword123!
+      KC_HOSTNAME: https://auth.local
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+    volumes:
+      - keycloak_data:/opt/keycloak/data
+    networks:
+      - platform_net
+
+  gitlab:
+    image: gitlab/gitlab-ce:latest
+    container_name: lab5-gitlab
+    restart: unless-stopped
+    hostname: gitlab.local
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'https://gitlab.local'
+        nginx['listen_port'] = 80
+        nginx['listen_https'] = false
+        nginx['proxy_set_headers'] = {
+          "X-Forwarded-Proto" => "https",
+          "X-Forwarded-Ssl" => "on"
+        }
+
+        # Включение встроенного Container Registry
+        registry_external_url 'https://gitlab.local'
+        gitlab_rails['registry_enabled'] = true
+        registry['enable'] = true
+        registry['nginx']['enable'] = true
+        registry['nginx']['listen_port'] = 5050
+        registry['nginx']['listen_https'] = false
+
+        # Начальный пароль root (действует первые 24 часа)
+        gitlab_rails['initial_root_password'] = 'GitlabRootPass123!'
+
+        # Оптимизация потребления RAM для Apple Silicon / Docker Desktop
+        puma['worker_processes'] = 2
+        sidekiq['concurrency'] = 5
+        prometheus_monitoring['enable'] = false
+        alertmanager['enable'] = false
+        node_exporter['enable'] = false
+        redis_exporter['enable'] = false
+        postgres_exporter['enable'] = false
+        gitlab_exporter['enable'] = false
+
+        # Интеграция SSO с Keycloak через OpenID Connect (OmniAuth)
+        gitlab_rails['omniauth_enabled'] = true
+        gitlab_rails['omniauth_allow_single_sign_on'] = ['openid_connect']
+        gitlab_rails['omniauth_block_auto_created_users'] = false
+        gitlab_rails['omniauth_providers'] = [
+          {
+            name: 'openid_connect',
+            label: 'Keycloak SSO',
+            args: {
+              name: 'openid_connect',
+              scope: ['openid', 'profile', 'email'],
+              response_type: 'code',
+              issuer: 'https://auth.local/realms/devops-platform',
+              discovery: true,
+              client_auth_method: 'query',
+              uid_field: 'preferred_username',
+              send_scope_to_token_endpoint: 'true',
+              client_options: {
+                identifier: 'gitlab-client',
+                secret: '5w2vpQ7xfFEfQNqUhYK19Ua8ojPxCOmt',
+                redirect_uri: 'https://gitlab.local/users/auth/openid_connect/callback'
+              }
+            }
+          }
+        ]
+    ports:
+      - "2222:22"
+    volumes:
+      - gitlab_config:/etc/gitlab
+      - gitlab_logs:/var/log/gitlab
+      - gitlab_data:/var/opt/gitlab
+      - ./config/nginx/certs/platform_gitlab.crt:/etc/gitlab/trusted-certs/platform_gitlab.crt
+    shm_size: '256m'
+    networks:
+      - platform_net
+
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: lab5-grafana
+    restart: unless-stopped
+    environment:
+      GF_SERVER_ROOT_URL: https://grafana.local
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: GrafanaAdmin123!
+      # Настройка SSO через Keycloak (Generic OAuth)
+      GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
+      GF_AUTH_GENERIC_OAUTH_NAME: "Keycloak SSO"
+      GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP: "true"
+      GF_AUTH_GENERIC_OAUTH_CLIENT_ID: "grafana-client"
+      GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET: "hZzZU3CNgwFEyZuU5xr8wOxjlWTje4WA"
+      GF_AUTH_GENERIC_OAUTH_SCOPES: "openid profile email"
+      GF_AUTH_GENERIC_OAUTH_AUTH_URL: "https://auth.local/realms/devops-platform/protocol/openid-connect/auth"
+      GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "https://auth.local/realms/devops-platform/protocol/openid-connect/token"
+      GF_AUTH_GENERIC_OAUTH_API_URL: "https://auth.local/realms/devops-platform/protocol/openid-connect/userinfo"
+      GF_AUTH_GENERIC_OAUTH_TLS_SKIP_VERIFY_INSECURE: "true"
+      GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(roles[*], 'admin') && 'Admin' || 'Editor'"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - platform_net
+  nginx-exporter:
+    image: nginx/nginx-prometheus-exporter:1.3.0
+    container_name: lab5-nginx-exporter
+    restart: unless-stopped
+    command:
+      - '--nginx.scrape-uri=http://nginx:8080/nginx_status'
+    depends_on:
+      - nginx
+    networks:
+      - platform_net
+
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: lab5-prometheus
+    restart: unless-stopped
+    ports:
+      - "9091:9090"
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - nginx-exporter
+    networks:
+      - platform_net
+
+volumes:
+  keycloak_data:
+  gitlab_config:
+  gitlab_logs:
+  gitlab_data:
+  grafana_data:
+  prometheus_data:
+
+
+networks:
+  platform_net:
+    driver: bridge
